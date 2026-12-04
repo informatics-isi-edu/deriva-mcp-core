@@ -9,7 +9,8 @@ auth layer handles bearer token extraction and 401 responses automatically.
 On each request:
     1. FastMCP extracts the Authorization: Bearer <token> header and calls verify_token()
     2. verify_token() introspects the token via Credenza POST /introspect
-    3. Validates the token is active and audience contains DERIVA_MCP_SERVER_RESOURCE
+    3. Validates the token is active and audience contains DERIVA_MCP_SERVER_RESOURCE,
+       and that it satisfies DERIVA_MCP_CLIENT_REQUIRED_CLAIMS for its client
     4. Obtains a derived DERIVA-scoped token via the smart token cache (exchange on miss)
     5. Sets the per-request credential and mutation-allowed contextvars
     6. Returns an AccessToken; returning None causes FastMCP to issue a 401
@@ -36,6 +37,15 @@ from ..telemetry import audit_event
 logger = logging.getLogger(__name__)
 
 
+def _claim_value(value: Any) -> Any:
+    """The value to compare for one claim entry. Credenza renders groups and roles
+    as {"id": ..., "display_name": ...} objects (Globus groups, for example); those
+    compare by their id."""
+    if isinstance(value, dict) and "id" in value:
+        return value["id"]
+    return value
+
+
 def _satisfies_claim_spec(payload: dict[str, Any], claim_spec: dict[str, Any]) -> bool:
     """Return True if payload satisfies all entries in claim_spec.
 
@@ -48,11 +58,14 @@ def _satisfies_claim_spec(payload: dict[str, Any], claim_spec: dict[str, Any]) -
         actual is itself a list, it must contain at least one required value.
       - required is a scalar: actual must equal it, OR if actual is a list it
         must contain the required value.
+      - an actual value that is an object with an "id" (a Credenza group or role
+        entry) is compared by its id.
     """
     for claim_name, required in claim_spec.items():
         actual = payload.get(claim_name)
         if actual is None:
             return False
+        actual = [_claim_value(v) for v in actual] if isinstance(actual, list) else _claim_value(actual)
         if isinstance(required, list):
             if isinstance(actual, list):
                 if not any(v in actual for v in required):
@@ -87,6 +100,30 @@ class CredenzaTokenVerifier:
         self._token_cache = token_cache
         self._introspect_cache = introspect_cache
 
+    def _client_permitted(self, payload: dict[str, Any], principal: str) -> bool:
+        """Apply client_required_claims: False (and an audit event) when the token's
+        client has a requirement the payload does not satisfy, or when requirements
+        are configured but the payload does not say which client the token is for."""
+        requirements = self._settings.client_required_claims
+        if not requirements:
+            return True
+        client_id = payload.get("client_id")
+        if not client_id:
+            logger.warning(
+                "Refusing token for principal=%s: client_required_claims is set but the "
+                "introspection response has no client_id",
+                principal,
+            )
+            audit_event("client_claim_denied", principal=principal, reason="no_client_id")
+            return False
+        spec = requirements.get(client_id)
+        if spec is None or _satisfies_claim_spec(payload, spec):
+            return True
+        audit_event(
+            "client_claim_denied", principal=principal, client_id=client_id, reason="claim_mismatch"
+        )
+        return False
+
     async def verify_token(self, token: str) -> AccessToken | None:
         """Validate a bearer token and set the per-request DERIVA credential.
 
@@ -115,6 +152,11 @@ class CredenzaTokenVerifier:
                 result.aud,
             )
             audit_event("token_audience_mismatch", principal=principal)
+            return None
+
+        # Step 2a: apply the requirement of the client the token was issued to, if any,
+        # before spending a token exchange on a caller that will be refused
+        if not self._client_permitted(result.payload, principal):
             return None
 
         # Step 3: obtain a DERIVA-scoped derived token via the cache

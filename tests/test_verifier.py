@@ -245,6 +245,28 @@ def test_claim_spec_multiple_keys_all_must_match():
     assert not _satisfies_claim_spec(payload, {"groups": ["mcp-mutator"], "tier": "basic"})
 
 
+_GLOBUS_GROUP = "https://auth.globus.org/3938e0d0-ed35-11e5-8641-22000ab4b42b"
+
+
+def test_claim_spec_matches_group_objects_by_id():
+    """Credenza renders Globus groups as {"id", "display_name"} objects."""
+    payload = {
+        "groups": [
+            {"id": "https://auth.globus.org/other", "display_name": "Other"},
+            {"id": _GLOBUS_GROUP, "display_name": "FaceBase Curators"},
+        ]
+    }
+    assert _satisfies_claim_spec(payload, {"groups": [_GLOBUS_GROUP]})
+    assert _satisfies_claim_spec(payload, {"groups": _GLOBUS_GROUP})
+    assert not _satisfies_claim_spec(payload, {"groups": ["https://auth.globus.org/nope"]})
+
+
+def test_claim_spec_mixed_strings_and_group_objects():
+    payload = {"groups": ["plain-group", {"id": _GLOBUS_GROUP, "display_name": "G"}]}
+    assert _satisfies_claim_spec(payload, {"groups": ["plain-group"]})
+    assert _satisfies_claim_spec(payload, {"groups": [_GLOBUS_GROUP]})
+
+
 # ---------------------------------------------------------------------------
 # Mutation claim: verify_token sets _mutation_allowed contextvar
 # ---------------------------------------------------------------------------
@@ -365,3 +387,113 @@ async def test_verify_token_sets_admin_allowed_false_when_no_claim_configured(
     )
     await _make_verifier(test_settings).verify_token(_TOKEN)
     assert _admin_allowed.get() is False
+
+
+# ---------------------------------------------------------------------------
+# Per-client requirement: client_required_claims
+# ---------------------------------------------------------------------------
+
+_CLIENT_RULES = {"claude-connector": {"groups": [_GLOBUS_GROUP]}}
+
+
+def _client_gated_settings(test_settings: Settings) -> Settings:
+    return Settings(**{**test_settings.model_dump(), "client_required_claims": _CLIENT_RULES})
+
+
+def _gated_payload(test_settings: Settings, **extra):
+    return {
+        "active": True,
+        "sub": _SUB,
+        "iss": _ISS,
+        "aud": [test_settings.server_resource],
+        "exp": _EXP,
+        **extra,
+    }
+
+
+def _capture_audit(caplog):
+    """The audit logger does not propagate; attach caplog's handler directly."""
+    audit_log = logging.getLogger("deriva_mcp_core.telemetry.audit.logger")
+    audit_log.addHandler(caplog.handler)
+    return audit_log
+
+
+async def test_client_rule_permits_member(httpx_mock, test_settings):
+    settings = _client_gated_settings(test_settings)
+    httpx_mock.add_response(
+        url=_introspect_url(settings),
+        json=_gated_payload(
+            settings,
+            client_id="claude-connector",
+            groups=[{"id": _GLOBUS_GROUP, "display_name": "FaceBase"}],
+        ),
+    )
+    httpx_mock.add_response(
+        url=_token_url(settings), json={"access_token": _DERIVED, "expires_in": 1800}
+    )
+    access_token = await _make_verifier(settings).verify_token(_TOKEN)
+    assert access_token is not None
+    assert access_token.token == _DERIVED
+
+
+async def test_client_rule_refuses_non_member_without_exchange(httpx_mock, test_settings, caplog):
+    settings = _client_gated_settings(test_settings)
+    httpx_mock.add_response(
+        url=_introspect_url(settings),
+        json=_gated_payload(
+            settings,
+            client_id="claude-connector",
+            groups=[{"id": "https://auth.globus.org/other", "display_name": "Other"}],
+        ),
+    )
+    audit_log = _capture_audit(caplog)
+    try:
+        with caplog.at_level(logging.INFO, logger="deriva_mcp_core.telemetry.audit.logger"):
+            assert await _make_verifier(settings).verify_token(_TOKEN) is None
+    finally:
+        audit_log.removeHandler(caplog.handler)
+    assert len(httpx_mock.get_requests()) == 1  # no token exchange
+    assert any("client_claim_denied" in r.getMessage() for r in caplog.records)
+
+
+async def test_client_rule_does_not_apply_to_other_clients(httpx_mock, test_settings):
+    """The chatbot's users are unaffected by the Claude connector's rule."""
+    settings = _client_gated_settings(test_settings)
+    httpx_mock.add_response(
+        url=_introspect_url(settings),
+        json=_gated_payload(settings, client_id="deriva-chatbot"),
+    )
+    httpx_mock.add_response(
+        url=_token_url(settings), json={"access_token": _DERIVED, "expires_in": 1800}
+    )
+    assert await _make_verifier(settings).verify_token(_TOKEN) is not None
+
+
+async def test_client_rule_refuses_token_without_client_id(httpx_mock, test_settings):
+    """With rules configured, a token whose client is unknown is refused (fail closed)."""
+    settings = _client_gated_settings(test_settings)
+    httpx_mock.add_response(
+        url=_introspect_url(settings),
+        json=_gated_payload(settings, groups=[{"id": _GLOBUS_GROUP, "display_name": "G"}]),
+    )
+    assert await _make_verifier(settings).verify_token(_TOKEN) is None
+    assert len(httpx_mock.get_requests()) == 1
+
+
+async def test_no_client_rules_ignores_missing_client_id(httpx_mock, test_settings):
+    httpx_mock.add_response(
+        url=_introspect_url(test_settings), json=_gated_payload(test_settings)
+    )
+    httpx_mock.add_response(
+        url=_token_url(test_settings), json={"access_token": _DERIVED, "expires_in": 1800}
+    )
+    assert await _make_verifier(test_settings).verify_token(_TOKEN) is not None
+
+
+def test_client_required_claims_from_env(monkeypatch):
+    monkeypatch.setenv(
+        "DERIVA_MCP_CLIENT_REQUIRED_CLAIMS",
+        '{"claude-connector": {"groups": ["' + _GLOBUS_GROUP + '"]}}',
+    )
+    settings = Settings(_env_file=None)
+    assert settings.client_required_claims == _CLIENT_RULES

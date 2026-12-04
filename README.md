@@ -142,6 +142,7 @@ and the [Deployment Guide](docs/deployment-guide.md).
 | `DERIVA_MCP_PLUGIN_ALLOWLIST`                     | *(unset -- allow all)*        | Comma-separated list of plugin entry point names to load; empty string disables all external plugins                                                                                                                                   |
 | `DERIVA_MCP_MUTATION_REQUIRED_CLAIM`              | *(unset)*                     | JSON claim spec that must match the token introspection payload before mutations are permitted (e.g. `{"groups": ["deriva-mcp-mutator"]}`)                                                                                             |
 | `DERIVA_MCP_ADMIN_REQUIRED_CLAIM`                 | *(unset)*                     | JSON claim spec required for admin-only tools. **Fails closed when unset**, unlike the mutation claim (see below)                                                                                                                      |
+| `DERIVA_MCP_CLIENT_REQUIRED_CLAIMS`               | *(unset)*                     | JSON map of OAuth client ID to claim spec; tokens issued to a listed client are refused unless they satisfy it (see below)                                                                                                             |
 | `DERIVA_MCP_TOKEN_CACHE_BUFFER_SECONDS`           | `60`                          | Re-exchange derived tokens this many seconds before they expire                                                                                                                                                                        |
 | `DERIVA_MCP_INTROSPECT_CACHE_TTL_SECONDS`         | `60`                          | How long to cache token introspection results                                                                                                                                                                                          |
 | `DERIVA_MCP_SCHEMA_CACHE_TTL_SECONDS`             | `900`                         | How long to cache fetched ERMrest schema documents per (catalog, user). Also bounds how quickly a user's narrowed/revoked access is reflected, since schema-mutating tools invalidate on write but permission changes are not observed |
@@ -285,6 +286,33 @@ List values use OR semantics (any match is sufficient). Multiple keys use AND se
 (all must match). Users who fail the check receive an error response and a
 `mutation_claim_denied` audit event. The kill switch takes precedence when both
 controls are active.
+
+### Per-client access requirement
+
+To require a claim of users who connect through a particular OAuth client, without
+affecting other clients' users, map the client ID to a claim spec:
+
+```ini
+# Only members of this Globus group may connect through the Claude connector
+DERIVA_MCP_CLIENT_REQUIRED_CLAIMS = {"claude-connector": {"groups": ["https://auth.globus.org/<group-uuid>"]}}
+
+# Only holders of this role (e.g. from Credenza's ERMrest roles provider) may connect
+DERIVA_MCP_CLIENT_REQUIRED_CLAIMS = {"claude-connector": {"roles": ["tag:example.org,2026:role/<role-name>"]}}
+```
+
+The client is the one the MCP token was issued to, taken from the `client_id` of the
+Credenza introspection response (Credenza returns it for every token issued through a
+registered client). A token issued to a listed client whose introspection payload does
+not satisfy the spec is refused with a 401 and a `client_claim_denied` audit event,
+before any token exchange. Tokens issued to clients not listed are unaffected. **When
+this setting is present, a token whose introspection response has no `client_id` is
+refused**, since the server cannot tell whether a rule applies; an older Credenza that
+does not return `client_id` therefore locks out every caller until it is upgraded.
+
+The claim spec format is the same as `DERIVA_MCP_MUTATION_REQUIRED_CLAIM`. Group and role
+entries that Credenza renders as `{"id", "display_name"}` objects (Globus groups and
+roles from the ERMrest roles provider, for example) are matched by their `id`, so name
+the group or role by its full id.
 
 ### Admin-only tool claim gating
 

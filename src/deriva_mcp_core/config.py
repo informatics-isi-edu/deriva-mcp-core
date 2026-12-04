@@ -198,6 +198,18 @@ class Settings(BaseSettings):
     # unaffected and always permits admin-only tools.
     admin_required_claim: dict[str, Any] | None = None
 
+    # Per-client access requirement. Maps an OAuth client ID (the client the MCP token
+    # was issued to, from the introspection response's client_id) to a claim_spec in
+    # the same format as mutation_required_claim. A token issued to a listed client is
+    # refused (401) unless its introspection payload satisfies that client's spec.
+    # Tokens issued to clients not listed are unaffected.
+    # Example: DERIVA_MCP_CLIENT_REQUIRED_CLAIMS={"claude-connector":
+    #     {"groups": ["https://auth.globus.org/<group-uuid>"]}}
+    # SECURITY: when this is set, a token whose introspection response carries no
+    # client_id is refused, since the server cannot tell whether a rule applies
+    # (Credenza returns client_id for every token issued through a registered client).
+    client_required_claims: dict[str, dict[str, Any]] | None = None
+
     # Set to True when this service runs behind a reverse proxy (Traefik, nginx,
     # Apache mod_proxy) that sets X-Forwarded-For.  Enables uvicorn's
     # ProxyHeadersMiddleware so that request.client reflects the real client IP
