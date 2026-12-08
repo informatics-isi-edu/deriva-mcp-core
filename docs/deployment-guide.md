@@ -27,7 +27,11 @@ a TLS-terminating reverse proxy (Traefik, Apache, or nginx) that:
 
 Authentication is handled entirely by the server itself -- no `ForwardAuth` middleware
 or external auth proxy is needed. The server validates each Bearer token via Credenza
-introspection and exchanges it for a DERIVA-scoped derived token.
+introspection and exchanges it for a DERIVA-scoped derived token, so DERIVA calls run
+as the caller. For OAuth clients listed in `DERIVA_MCP_PUBLIC_ONLY_CLIENTS` it skips the
+exchange and DERIVA calls run as anonymous, unless the caller satisfies that client's
+`full_access` claim spec (see
+[Public-only clients](../README.md#public-only-clients) in the README).
 
 The server must be registered as a confidential client in Credenza with:
 

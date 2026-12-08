@@ -221,6 +221,21 @@ class Settings(BaseSettings):
     # (Credenza returns client_id for every token issued through a registered client).
     client_required_claims: dict[str, dict[str, Any]] | None = None
 
+    # Per-client public-only access. Maps an OAuth client ID to a rule. Requests through
+    # a listed client still authenticate (the token is introspected and the caller is
+    # identified and audited), but their DERIVA calls run with empty credentials, as
+    # anonymous: public data only, no mutations. Optional "full_access" is a claim_spec
+    # (same format as mutation_required_claim): callers satisfying it get normal
+    # delegated access (their own DERIVA permissions) through that client.
+    # Clients not listed are unaffected.
+    # Example: DERIVA_MCP_PUBLIC_ONLY_CLIENTS={"deriva-chatbot": {},
+    #     "claude-connector": {"full_access": {"groups": ["https://auth.globus.org/<uuid>"]}}}
+    # Use it to keep restricted data out of clients that pass results to third parties
+    # (an LLM service) except for callers approved to do so.
+    # SECURITY: when this is set, a token whose introspection response carries no
+    # client_id runs public-only, since the server cannot tell whether a rule applies.
+    public_only_clients: dict[str, dict[str, Any]] | None = None
+
     # Set to True when this service runs behind a reverse proxy (Traefik, nginx,
     # Apache mod_proxy) that sets X-Forwarded-For.  Enables uvicorn's
     # ProxyHeadersMiddleware so that request.client reflects the real client IP
@@ -256,6 +271,29 @@ class Settings(BaseSettings):
                 return True
             if v.lower() in ("false", "0", "no"):
                 return False
+        return v
+
+    @field_validator("public_only_clients")
+    @classmethod
+    def _check_public_only_clients(cls, v: dict[str, dict[str, Any]] | None) -> object:
+        """Each rule is an object whose only key is the optional "full_access" claim_spec
+        (a non-empty object). A misspelled key would silently grant nothing, so refuse it."""
+        if v is None:
+            return v
+        for client_id, rule in v.items():
+            if not isinstance(rule, dict):
+                raise ValueError(f"public_only_clients[{client_id!r}] must be an object")
+            unknown = set(rule) - {"full_access"}
+            if unknown:
+                raise ValueError(
+                    f"public_only_clients[{client_id!r}] has unknown keys {sorted(unknown)}; "
+                    "the only key is full_access"
+                )
+            full_access = rule.get("full_access")
+            if full_access is not None and (not isinstance(full_access, dict) or not full_access):
+                raise ValueError(
+                    f"public_only_clients[{client_id!r}].full_access must be a non-empty claim_spec object"
+                )
         return v
 
     def remap_url(self, url: str) -> str:

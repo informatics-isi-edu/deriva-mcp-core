@@ -223,6 +223,14 @@ In stdio mode, `get_catalog` and `get_hatrac_store` read from
 `~/.deriva/credential.json` automatically. `get_request_credential()` returns the
 same credential dict. No code changes are needed to support both modes.
 
+In HTTP mode an authenticated request does not always carry the caller's DERIVA
+credential. For a request through a client listed in `DERIVA_MCP_PUBLIC_ONLY_CLIENTS`
+(see [Public-only clients](../README.md#public-only-clients)), the server performs no
+token exchange: `get_request_credential()` and `get_credential(hostname)` return `{}`, and `get_catalog` and
+`get_hatrac_store` connect as anonymous, exactly as for an anonymous request. Do not
+treat an authenticated principal as proof of delegated access, and do not look for
+another credential to fall back on; pass along what these functions return.
+
 ### Handling Downstream 401s
 
 Wrap all ERMrest and Hatrac calls in `with deriva_call():`. This context manager
@@ -372,6 +380,12 @@ async def _do_long_operation(task_id: str, hostname: str, catalog_id: str) -> di
     # ... batch 2 ...
     return {"result": "done"}
 ```
+
+A task submitted from an anonymous or public-only request captures no bearer token, so
+`get_credential(task_id)` raises `RuntimeError` for it, just as in stdio mode. Such a
+task cannot obtain delegated credentials; a task body that must run for those callers
+should use `get_catalog` / `get_hatrac_store`, which keep the anonymous credential of
+the submitting request.
 
 To pass `task_id` into the coroutine, use a closure or pass it as a parameter:
 

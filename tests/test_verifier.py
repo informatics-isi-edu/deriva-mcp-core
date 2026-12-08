@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import time
 
+import pytest
+
 from deriva_mcp_core.auth.introspect_cache import IntrospectionCache
 from deriva_mcp_core.auth.token_cache import DerivedTokenCache
 from deriva_mcp_core.auth.verifier import CredenzaTokenVerifier, _satisfies_claim_spec
@@ -497,3 +499,123 @@ def test_client_required_claims_from_env(monkeypatch):
     )
     settings = Settings(_env_file=None)
     assert settings.client_required_claims == _CLIENT_RULES
+
+
+# ---------------------------------------------------------------------------
+# Public-only clients: authenticated and audited, but DERIVA calls run anonymously
+# ---------------------------------------------------------------------------
+
+_APPROVED_GROUP = "https://auth.globus.org/approved"
+_PUBLIC_RULES = {
+    "deriva-chatbot": {},
+    "claude-connector": {"full_access": {"groups": [_APPROVED_GROUP]}},
+}
+
+
+def _public_only_settings(test_settings: Settings, **extra) -> Settings:
+    return Settings(**{**test_settings.model_dump(), "public_only_clients": _PUBLIC_RULES, **extra})
+
+
+async def _verify_public(settings, httpx_mock, payload):
+    """Verify a token for a request expected to be public-only: no exchange is mocked,
+    so an attempted exchange fails the test (pytest-httpx refuses unregistered requests)."""
+    httpx_mock.add_response(url=_introspect_url(settings), json=payload)
+    return await _make_verifier(settings).verify_token(_TOKEN)
+
+
+async def test_public_only_client_runs_anonymously(httpx_mock, test_settings):
+    from deriva_mcp_core.context import _current_bearer_token
+
+    settings = _public_only_settings(
+        test_settings,
+        mutation_required_claim=None,
+        admin_required_claim={"groups": ["mcp-admins"]},
+    )
+    payload = _gated_payload(settings, client_id="deriva-chatbot", groups=["mcp-admins"])
+    access_token = await _verify_public(settings, httpx_mock, payload)
+    assert access_token is not None
+    assert access_token.client_id == f"{_ISS}/{_SUB}"
+    assert len(httpx_mock.get_requests()) == 1  # introspection only, no token exchange
+    assert _current_credential.get() == {}
+    assert _current_user_id.get() == f"{_ISS}/{_SUB}#public"
+    assert _current_bearer_token.get() is None  # background tasks cannot exchange it
+    assert _mutation_allowed.get() is False  # even with no mutation claim configured
+    assert _admin_allowed.get() is True  # admin tools are governed by the admin claim only
+
+
+async def test_public_only_client_without_full_access_claim(httpx_mock, test_settings):
+    settings = _public_only_settings(test_settings)
+    payload = _gated_payload(settings, client_id="claude-connector", groups=[{"id": "https://auth.globus.org/other"}])
+    assert await _verify_public(settings, httpx_mock, payload) is not None
+    assert _current_credential.get() == {}
+    assert _current_user_id.get().endswith("#public")
+
+
+async def test_public_only_client_full_access_claim_gets_delegation(httpx_mock, test_settings):
+    settings = _public_only_settings(test_settings)
+    httpx_mock.add_response(
+        url=_introspect_url(settings),
+        json=_gated_payload(settings, client_id="claude-connector", groups=[{"id": _APPROVED_GROUP, "display_name": "A"}]),
+    )
+    httpx_mock.add_response(url=_token_url(settings), json={"access_token": _DERIVED, "expires_in": 1800})
+    access_token = await _make_verifier(settings).verify_token(_TOKEN)
+    assert access_token.token == _DERIVED
+    assert _current_credential.get() == {"bearer-token": _DERIVED}
+    assert _current_user_id.get() == f"{_ISS}/{_SUB}"
+    assert _mutation_allowed.get() is True
+
+
+async def test_unlisted_client_gets_delegation(httpx_mock, test_settings):
+    settings = _public_only_settings(test_settings)
+    httpx_mock.add_response(url=_introspect_url(settings), json=_gated_payload(settings, client_id="deriva-cli"))
+    httpx_mock.add_response(url=_token_url(settings), json={"access_token": _DERIVED, "expires_in": 1800})
+    await _make_verifier(settings).verify_token(_TOKEN)
+    assert _current_credential.get() == {"bearer-token": _DERIVED}
+    assert _current_user_id.get() == f"{_ISS}/{_SUB}"
+
+
+async def test_public_only_rules_treat_missing_client_id_as_public(httpx_mock, test_settings):
+    settings = _public_only_settings(test_settings)
+    payload = _gated_payload(settings, groups=[{"id": _APPROVED_GROUP}])
+    assert await _verify_public(settings, httpx_mock, payload) is not None
+    assert _current_credential.get() == {}
+
+
+async def test_public_only_audit_records_access_mode(httpx_mock, test_settings, caplog):
+    settings = _public_only_settings(test_settings)
+    audit_log = _capture_audit(caplog)
+    try:
+        with caplog.at_level(logging.INFO, logger="deriva_mcp_core.telemetry.audit.logger"):
+            await _verify_public(settings, httpx_mock, _gated_payload(settings, client_id="deriva-chatbot"))
+    finally:
+        audit_log.removeHandler(caplog.handler)
+    verified = [r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == "token_verified"]
+    assert verified  # caplog may see the record more than once
+    assert all(v["access"] == "public" for v in verified)
+    assert all(v["principal"] == f"{_ISS}/{_SUB}#public" for v in verified)
+
+
+async def test_client_rule_still_refuses_before_public_only(httpx_mock, test_settings):
+    """The per-client requirement is applied first: a refused caller gets nothing."""
+    settings = _public_only_settings(test_settings, client_required_claims=_CLIENT_RULES)
+    payload = _gated_payload(settings, client_id="claude-connector", groups=[{"id": "https://auth.globus.org/other"}])
+    assert await _verify_public(settings, httpx_mock, payload) is None
+
+
+def test_public_only_clients_from_env(monkeypatch):
+    monkeypatch.setenv(
+        "DERIVA_MCP_PUBLIC_ONLY_CLIENTS",
+        '{"deriva-chatbot": {}, "claude-connector": {"full_access": {"groups": ["' + _APPROVED_GROUP + '"]}}}',
+    )
+    assert Settings(_env_file=None).public_only_clients == _PUBLIC_RULES
+
+
+@pytest.mark.parametrize("rules, message", [
+    ({"c": []}, "valid dictionary"),  # pydantic's own type check
+    ({"c": {"full_acess": {"groups": ["g"]}}}, "unknown keys"),
+    ({"c": {"full_access": {}}}, "non-empty claim_spec"),
+    ({"c": {"full_access": ["g"]}}, "non-empty claim_spec"),
+])
+def test_public_only_clients_rejects_malformed(rules, message):
+    with pytest.raises(ValueError, match=message):
+        Settings(_env_file=None, public_only_clients=rules)

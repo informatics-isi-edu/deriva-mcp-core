@@ -6,6 +6,9 @@
 A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for the
 [DERIVA](https://deriva.isi.edu/) platform. Exposes ERMrest and Hatrac as MCP tools
 with per-request OAuth authentication via [Credenza](https://github.com/informatics-isi-edu/credenza).
+Authenticated callers normally act in DERIVA as themselves, through a delegated token;
+an operator can instead run callers of chosen clients as anonymous (see
+[Public-only clients](#public-only-clients)).
 
 ## Contents
 
@@ -27,10 +30,10 @@ with per-request OAuth authentication via [Credenza](https://github.com/informat
 
 ## Transport Modes
 
-| Mode    | Auth                                                        | Use Case                          |
-|---------|-------------------------------------------------------------|-----------------------------------|
-| `stdio` | Local credential from `~/.deriva/credential.json`           | Local development, Claude Desktop |
-| `http`  | Per-request Bearer token via Credenza introspect + exchange | Production multi-user deployment  |
+| Mode    | Auth                                                                                                | Use Case                          |
+|---------|-----------------------------------------------------------------------------------------------------|-----------------------------------|
+| `stdio` | Local credential from `~/.deriva/credential.json`                                                   | Local development, Claude Desktop |
+| `http`  | Per-request Bearer token via Credenza introspect + exchange (no exchange for public-only clients)   | Production multi-user deployment  |
 
 ---
 
@@ -94,7 +97,9 @@ By default, all mutating tools are disabled in stdio mode as well -- set
 ### HTTP (production)
 
 HTTP mode validates each request's Bearer token against Credenza and exchanges it for a
-DERIVA-scoped derived token. Create a `deriva-mcp.env` file (see
+DERIVA-scoped derived token, so DERIVA calls run as the caller; for clients listed in
+`DERIVA_MCP_PUBLIC_ONLY_CLIENTS` it skips the exchange and DERIVA calls run as anonymous
+(see [Public-only clients](#public-only-clients)). Create a `deriva-mcp.env` file (see
 [Configuration Reference](#configuration-reference)) and run:
 
 ```bash
@@ -144,6 +149,7 @@ and the [Deployment Guide](docs/deployment-guide.md).
 | `DERIVA_MCP_MUTATION_REQUIRED_CLAIM`              | *(unset)*                     | JSON claim spec that must match the token introspection payload before mutations are permitted (e.g. `{"groups": ["deriva-mcp-mutator"]}`)                                                                                             |
 | `DERIVA_MCP_ADMIN_REQUIRED_CLAIM`                 | *(unset)*                     | JSON claim spec required for admin-only tools. **Fails closed when unset**, unlike the mutation claim (see below)                                                                                                                      |
 | `DERIVA_MCP_CLIENT_REQUIRED_CLAIMS`               | *(unset)*                     | JSON map of OAuth client ID to claim spec; tokens issued to a listed client are refused unless they satisfy it (see below)                                                                                                             |
+| `DERIVA_MCP_PUBLIC_ONLY_CLIENTS`                  | *(unset)*                     | JSON map of OAuth client ID to `{"full_access": <claim spec>}` or `{}`; requests through a listed client run as anonymous (public data, no mutations) unless the caller satisfies `full_access` (see [Public-only clients](#public-only-clients)) |
 | `DERIVA_MCP_TOKEN_CACHE_BUFFER_SECONDS`           | `60`                          | Re-exchange derived tokens this many seconds before they expire                                                                                                                                                                        |
 | `DERIVA_MCP_INTROSPECT_CACHE_TTL_SECONDS`         | `60`                          | How long to cache token introspection results                                                                                                                                                                                          |
 | `DERIVA_MCP_SCHEMA_CACHE_TTL_SECONDS`             | `900`                         | How long to cache fetched ERMrest schema documents per (catalog, user). Also bounds how quickly a user's narrowed/revoked access is reflected, since schema-mutating tools invalidate on write but permission changes are not observed |
@@ -241,7 +247,8 @@ requiring users to authenticate would be unnecessary friction.
   to what an unauthenticated browser request would receive. Mutations are blocked
   regardless of the kill-switch setting -- anonymous access is always read-only.
 - **Valid token provided:** normal Credenza validation and token exchange; the request
-  runs as that authenticated user with their normal permissions.
+  runs as that authenticated user with their normal permissions, unless the token's
+  client is public-only (see [Public-only clients](#public-only-clients)).
 - **Invalid/expired token provided:** 401 response. A client that sends a token must
   send a valid one -- bad tokens are never silently downgraded to anonymous.
 
@@ -299,7 +306,8 @@ DERIVA_MCP_CLIENT_SECRET = your-client-secret
 
 ### Per-user mutation claim gating
 
-When the mutation kill switch is off, all authenticated users can execute mutating tools.
+When the mutation kill switch is off, all authenticated users can execute mutating tools,
+except those whose requests run public-only (see [Public-only clients](#public-only-clients)).
 To restrict mutations to users with a specific claim in their token introspection payload:
 
 ```ini
@@ -341,6 +349,46 @@ The claim spec format is the same as `DERIVA_MCP_MUTATION_REQUIRED_CLAIM`. Group
 entries that Credenza renders as `{"id", "display_name"}` objects (Globus groups and
 roles from the ERMrest roles provider, for example) are matched by their `id`, so name
 the group or role by its full id.
+
+### Public-only clients
+
+**The problem it addresses.** Whatever a tool returns goes to the client, and an LLM
+client (a chatbot, Claude) passes it on to its model provider. Through such a client a
+logged-in user's restricted data (access-controlled or DAR-gated records, protected
+files) can leave the deployment. Running those users anonymously would lose who did
+what; refusing them would lose the service.
+
+**What it does.** For the OAuth clients listed in `DERIVA_MCP_PUBLIC_ONLY_CLIENTS`, the
+server still authenticates every request (the token is introspected, the client
+requirement above applies, the caller is identified), but performs no token exchange:
+DERIVA calls run with empty credentials, as anonymous, so only public data is visible,
+and mutations are refused. An optional `full_access` claim spec names the callers who
+keep normal delegated access through that client, for example a group of people approved
+under a data use policy.
+
+```ini
+# Every chatbot user runs public-only; Claude connector users too, except members of the
+# approved group, who get their own access
+DERIVA_MCP_PUBLIC_ONLY_CLIENTS = {"deriva-chatbot": {}, "claude-connector": {"full_access": {"groups": ["https://auth.globus.org/<approved-group-uuid>"]}}}
+```
+
+- Clients not listed keep full delegation. The client comes from the introspection
+  response's `client_id`; when this setting is present, a token without one runs
+  public-only.
+- A public-only request's user id is `<principal>#public`. Audit events name the caller
+  with that id, and `token_verified` records `"access": "public"` (or `"delegated"`).
+  Per-user caches (schema views, RAG schema visibility, background tasks) are keyed by
+  it, so they never mix the public view with the same person's delegated one.
+- No bearer token is kept for a public-only request, so a background task it starts
+  cannot obtain delegated credentials either; tasks that need credentials fail as they
+  would for an anonymous caller.
+- Admin-only tools are governed by `DERIVA_MCP_ADMIN_REQUIRED_CLAIM` alone; they act on
+  shared server state, not DERIVA data.
+- `full_access` is checked against the claims in the caller's session, captured at login:
+  a person removed from the approved group keeps delegated access until their session
+  ends.
+- The setting is validated at startup: each rule is an object whose only key is the
+  optional `full_access`, a non-empty claim spec.
 
 ### Admin-only tool claim gating
 
