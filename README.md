@@ -190,7 +190,7 @@ from the mutation kill switch:
 | `rag_index_table`       | Index rows from a specific table into the vector store         |        |
 | `rag_ingest`            | Force a full re-crawl of one or all documentation sources      | Yes    |
 | `rag_ingest_datasets`   | Force re-enrichment of registered dataset indexers             | Yes    |
-| `rag_add_source`        | Register a new documentation source at runtime (persisted)     | Yes    |
+| `rag_add_source`        | Register a new documentation source at runtime (persisted only if indexing finds documents) | Yes    |
 | `rag_remove_source`     | Remove a runtime-added documentation source                    | Yes    |
 | `rag_import_chunks`     | Bulk-import pre-built chunks from a local JSON file            | Yes    |
 
@@ -372,6 +372,13 @@ admin-only tools, not permitted. There is no kill-switch equivalent -- set the c
 grant access, there is nothing to flip to allow it without one. Stdio mode (single local
 user, no token) always permits admin-only tools regardless of this setting. Users who
 fail the check receive an error response and an `admin_claim_denied` audit event.
+
+Every permitted call to an admin-only tool is audited, with the caller's principal: an
+event named after the tool (for example `rag_add_source`) on success, or
+`<tool>_failed` when the tool returns an error or raises, with `error_type` and, for an
+error result, the error text. Arguments are recorded as given when they are short
+scalars; strings over 200 characters and collections are summarized by type and length,
+so bulk payloads such as `rag_import_chunks`' chunks stay out of the audit log.
 
 ---
 

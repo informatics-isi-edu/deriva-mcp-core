@@ -776,7 +776,9 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
     ) -> str:
         """Register a new documentation source and immediately index it.
 
-        Persists the source to sources.json so it survives restarts.
+        Persists the source to sources.json so it survives restarts, but only when
+        indexing found at least one document: a repository, branch or path that does
+        not exist (or holds no documents) is reported as an error and not saved.
         Sources added via this tool are merged with built-in and plugin-declared
         sources at startup; plugin-declared sources take precedence on name conflict.
 
@@ -790,26 +792,35 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
         """
         if any(s.name == name for s in all_sources):
             return json.dumps({"error": f"Source {name!r} already exists"})
+        src = DocSource(
+            name=name,
+            owner=repo_owner,
+            repo=repo_name,
+            branch=branch,
+            path_prefix=path_prefix,
+            doc_type=doc_type,
+        )
+        # Index first and save only on success, so a guessed or mistyped repository
+        # is not persisted and retried (and failing) at every startup.
         try:
-            src = DocSource(
-                name=name,
-                owner=repo_owner,
-                repo=repo_name,
-                branch=branch,
-                path_prefix=path_prefix,
-                doc_type=doc_type,
-            )
-            docs_manager.add_source(src)
-            all_sources.append(src)
             count = await docs_manager.update(src)
-            return json.dumps({
-                "status": "added",
-                "name": name,
-                "chunks_indexed": count,
-            })
         except Exception as exc:
             logger.error("rag_add_source failed: %s", exc, exc_info=True)
-            return json.dumps({"error": str(exc)})
+            return json.dumps({"error": f"{exc}; source {name!r} was not saved"})
+        if not count:
+            return json.dumps({
+                "error": (
+                    f"No documents found in {repo_owner}/{repo_name} on branch {branch!r} "
+                    f"under {path_prefix!r}; source {name!r} was not saved"
+                )
+            })
+        docs_manager.add_source(src)
+        all_sources.append(src)
+        return json.dumps({
+            "status": "added",
+            "name": name,
+            "chunks_indexed": count,
+        })
 
     @ctx.tool(mutates=False, admin=True)
     async def rag_remove_source(name: str) -> str:

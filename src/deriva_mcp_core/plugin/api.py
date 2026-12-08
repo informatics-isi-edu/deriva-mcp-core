@@ -135,6 +135,57 @@ _ADMIN_REQUIRED_RESPONSE = json.dumps(
     {"error": "this tool requires an admin claim not present on your account"}
 )
 
+# Audit records keep short scalar arguments as given and summarize the rest, so bulk
+# payloads (e.g. rag_import_chunks' chunks) never reach the audit log.
+_AUDIT_MAX_ARG_LEN = 200
+_AUDIT_ERROR_MAX_LEN = 300
+
+
+def _audit_arguments(kwargs: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        if value is None or isinstance(value, (bool, int, float)):
+            summary[key] = value
+        elif isinstance(value, str):
+            summary[key] = value if len(value) <= _AUDIT_MAX_ARG_LEN else f"<str len={len(value)}>"
+        elif isinstance(value, (list, tuple, dict, set)):
+            summary[key] = f"<{type(value).__name__} len={len(value)}>"
+        else:
+            summary[key] = f"<{type(value).__name__}>"
+    return summary
+
+
+def _error_in_result(result: Any) -> str | None:
+    """The "error" of a tool's JSON object result, or None (tools report failures this way)."""
+    if not isinstance(result, str):
+        return None
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and parsed.get("error"):
+        return str(parsed["error"])[:_AUDIT_ERROR_MAX_LEN]
+    return None
+
+
+async def _audited_admin_call(fn: Callable, args: tuple, kwargs: dict[str, Any]) -> Any:
+    """Run an admin tool and audit it as <tool> on success, <tool>_failed on an error
+    result or exception. Admin tools change state every user shares (RAG sources and
+    indexes), so each call is recorded with the caller (principal, auto-injected)."""
+    name = fn.__name__
+    arguments = _audit_arguments(kwargs)
+    try:
+        result = await fn(*args, **kwargs)
+    except Exception as exc:
+        audit_event(f"{name}_failed", arguments=arguments, error_type=type(exc).__name__)
+        raise
+    error = _error_in_result(result)
+    if error is not None:
+        audit_event(f"{name}_failed", arguments=arguments, error_type="tool_error", error=error)
+    else:
+        audit_event(name, arguments=arguments)
+    return result
+
 
 class PluginContext:
     """Wraps a FastMCP instance and exposes the full plugin registration API."""
@@ -223,7 +274,9 @@ class PluginContext:
                 if admin and not is_admin_allowed():
                     audit_event("admin_claim_denied")
                     return _ADMIN_REQUIRED_RESPONSE
-                return await fn(*a, **kw)
+                if not admin:
+                    return await fn(*a, **kw)
+                return await _audited_admin_call(fn, a, kw)
 
             return mcp_decorator(guarded)
 

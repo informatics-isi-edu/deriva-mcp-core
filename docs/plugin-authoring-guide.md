@@ -181,7 +181,10 @@ shared/global server state rather than the caller's own scoped data (e.g. regist
 a documentation source, forcing a full re-crawl). Gated by
 `DERIVA_MCP_ADMIN_REQUIRED_CLAIM`, which **fails closed**: if unset, the tool is
 denied to every HTTP-mode caller, not permitted. Combine with `mutates=True` if the
-tool also writes to the DERIVA catalog -- both guards apply independently.
+tool also writes to the DERIVA catalog -- both guards apply independently. Permitted
+calls are audited for you (`<tool>` on success, `<tool>_failed` on an error result or
+exception, with summarized arguments); an `admin=True` tool needs no audit events of its
+own. Report failures as a JSON object with an `"error"` key so they are audited as failed.
 
 ### Credential Access
 
