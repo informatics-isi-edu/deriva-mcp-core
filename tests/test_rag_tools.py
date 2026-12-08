@@ -576,6 +576,76 @@ class TestRagUpdateDocs:
 
 
 # ---------------------------------------------------------------------------
+# Tests: rag_add_source saves a source only once indexing found documents
+# ---------------------------------------------------------------------------
+
+
+class TestRagAddSource:
+    _ARGS = {"name": "new-docs", "repo_owner": "org", "repo_name": "repo", "branch": "main",
+             "path_prefix": "docs/"}
+
+    async def test_indexing_error_not_saved(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.update = AsyncMock(side_effect=RuntimeError("404 Not Found"))
+        result = json.loads(await tools["rag_add_source"](**self._ARGS))
+        assert "404 Not Found" in result["error"]
+        assert "not saved" in result["error"]
+        docs_mgr.add_source.assert_not_called()
+
+    async def test_no_documents_not_saved(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.update = AsyncMock(return_value=0)
+        result = json.loads(await tools["rag_add_source"](**self._ARGS))
+        assert "No documents found" in result["error"]
+        docs_mgr.add_source.assert_not_called()
+        # nothing was registered, so the same name can be added once it is right
+        docs_mgr.update = AsyncMock(return_value=3)
+        result = json.loads(await tools["rag_add_source"](**self._ARGS))
+        assert result["status"] == "added"
+
+    async def test_success_saved_after_indexing(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.update = AsyncMock(return_value=4)
+        result = json.loads(await tools["rag_add_source"](**self._ARGS))
+        assert result == {"status": "added", "name": "new-docs", "chunks_indexed": 4}
+        docs_mgr.add_source.assert_called_once()
+        assert docs_mgr.add_source.call_args.args[0].repo == "repo"
+        # a second add of the same name is refused
+        assert "already exists" in json.loads(await tools["rag_add_source"](**self._ARGS))["error"]
+
+
+# ---------------------------------------------------------------------------
+# Tests: rag_remove_source tells a mistyped name from a protected source
+# ---------------------------------------------------------------------------
+
+
+class TestRagRemoveSource:
+    async def test_unknown_name(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.is_runtime_source = MagicMock(return_value=False)
+        result = json.loads(await tools["rag_remove_source"]("no-such-source"))
+        assert result["error"].startswith("No source named 'no-such-source'")
+        docs_mgr.remove_source.assert_not_called()
+
+    async def test_builtin_source_protected(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.is_runtime_source = MagicMock(return_value=False)
+        result = json.loads(await tools["rag_remove_source"]("deriva-py-docs"))
+        assert "built in or declared by a plugin" in result["error"]
+        docs_mgr.remove_source.assert_not_called()
+
+    async def test_runtime_source_removed(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.update = AsyncMock(return_value=2)
+        await tools["rag_add_source"](name="extra", repo_owner="org", repo_name="repo")
+        docs_mgr.is_runtime_source = MagicMock(return_value=True)
+        mock_store.delete_source = AsyncMock()
+        result = json.loads(await tools["rag_remove_source"]("extra"))
+        assert result == {"status": "removed", "name": "extra"}
+        docs_mgr.remove_source.assert_called_once_with("extra")
+
+
+# ---------------------------------------------------------------------------
 # Tests: rag_ingest (async task submission)
 # ---------------------------------------------------------------------------
 

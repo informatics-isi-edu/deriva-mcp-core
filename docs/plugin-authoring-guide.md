@@ -176,6 +176,16 @@ need to check either condition -- the guard runs before your function is called.
 **`mutates=False`** -- tool is read-only (including writes to the local vector
 store, which is not the DERIVA catalog). Not affected by the mutation kill switch.
 
+**`admin=True`** -- optional, independent of `mutates=`. Use for tools that affect
+shared/global server state rather than the caller's own scoped data (e.g. registering
+a documentation source, forcing a full re-crawl). Gated by
+`DERIVA_MCP_ADMIN_REQUIRED_CLAIM`, which **fails closed**: if unset, the tool is
+denied to every HTTP-mode caller, not permitted. Combine with `mutates=True` if the
+tool also writes to the DERIVA catalog -- both guards apply independently. Permitted
+calls are audited for you (`<tool>` on success, `<tool>_failed` on an error result or
+exception, with summarized arguments); an `admin=True` tool needs no audit events of its
+own. Report failures as a JSON object with an `"error"` key so they are audited as failed.
+
 ### Credential Access
 
 Three functions provide access to the current request's credential. Import from
@@ -212,6 +222,14 @@ must be called from within a tool or resource handler (not at module or
 In stdio mode, `get_catalog` and `get_hatrac_store` read from
 `~/.deriva/credential.json` automatically. `get_request_credential()` returns the
 same credential dict. No code changes are needed to support both modes.
+
+In HTTP mode an authenticated request does not always carry the caller's DERIVA
+credential. For a request through a client listed in `DERIVA_MCP_PUBLIC_ONLY_CLIENTS`
+(see [Public-only clients](../README.md#public-only-clients)), the server performs no
+token exchange: `get_request_credential()` and `get_credential(hostname)` return `{}`, and `get_catalog` and
+`get_hatrac_store` connect as anonymous, exactly as for an anonymous request. Do not
+treat an authenticated principal as proof of delegated access, and do not look for
+another credential to fall back on; pass along what these functions return.
 
 ### Handling Downstream 401s
 
@@ -362,6 +380,12 @@ async def _do_long_operation(task_id: str, hostname: str, catalog_id: str) -> di
     # ... batch 2 ...
     return {"result": "done"}
 ```
+
+A task submitted from an anonymous or public-only request captures no bearer token, so
+`get_credential(task_id)` raises `RuntimeError` for it, just as in stdio mode. Such a
+task cannot obtain delegated credentials; a task body that must run for those callers
+should use `get_catalog` / `get_hatrac_store`, which keep the anonymous credential of
+the submitting request.
 
 To pass `task_id` into the coroutine, use a closure or pass it as a parameter:
 

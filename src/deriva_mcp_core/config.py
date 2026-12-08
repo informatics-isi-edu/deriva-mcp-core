@@ -110,6 +110,38 @@ class Settings(BaseSettings):
     token_cache_buffer_seconds: int = 60
     introspect_cache_ttl_seconds: int = 60
 
+    # Schema cache tuning. The full ERMrest /schema document is expensive to
+    # generate server-side and is fetched with the requesting user's derived
+    # token (so it reflects their ACL view), so it is cached per (hostname,
+    # catalog_id, user). Schema-mutating tools invalidate their catalog's
+    # entries immediately on success (see plugin on_schema_change hook in
+    # tools/catalog.py), so this TTL only bounds two kinds of staleness the
+    # invalidation hook cannot see: (1) schema changes made outside this
+    # server (another client, another replica), and (2) ACL/permission
+    # changes for the cached user -- if a user's access is narrowed or
+    # revoked mid-session, they can keep seeing their previously-cached,
+    # now-too-permissive schema view for up to this many seconds. There is
+    # no hook into permission-change events, so this TTL is the only bound
+    # on that window. Lower it in deployments where prompt revocation of
+    # visible schema matters more than repeat-fetch cost. The
+    # invalidate_schema_cache tool clears a specific catalog's entries
+    # on demand instead of waiting out the TTL.
+    schema_cache_ttl_seconds: int = 900
+
+    # Whether invalidate_schema_cache requires the admin claim
+    # (DERIVA_MCP_ADMIN_REQUIRED_CLAIM), in addition to whatever mutation
+    # gating applies. The tool clears every cached user's schema entries for
+    # a caller-supplied (hostname, catalog_id) with no check that the caller
+    # has ever queried that catalog, so an unrestricted caller could force
+    # repeated full re-fetches for every other user of a catalog they simply
+    # named. Default False preserves self-service use (the caller who knows
+    # a schema changed outside this server doesn't need to find an admin);
+    # set True in deployments where that shared blast radius is a concern.
+    # When True, this tool inherits the admin claim's fail-closed behavior:
+    # if DERIVA_MCP_ADMIN_REQUIRED_CLAIM is unset, the tool is denied to
+    # everyone in HTTP mode, not permitted.
+    schema_cache_invalidation_admin_only: bool = False
+
     # Audit logging
     audit_use_syslog: bool = False
 
@@ -129,6 +161,17 @@ class Settings(BaseSettings):
     # When credenza_url is NOT set (anonymous-only mode), any provided bearer token
     # is rejected with 401 and all traffic is anonymous.
     allow_anonymous: bool = False
+
+    # Anonymous key (opt-in; mixed mode only: allow_anonymous with credenza_url set). When
+    # set, a request without a bearer token is served anonymously only when it carries this
+    # value in the X-Deriva-Anonymous-Key header; any other tokenless request gets 401 with
+    # an RFC 9728 WWW-Authenticate challenge, so OAuth clients (Claude, Claude Code) start
+    # their login instead of silently connecting anonymously. Set the same value as the
+    # chatbot's (deriva-mcp-ui) DERIVA_MCP_ANONYMOUS_KEY so its anonymous search-only mode
+    # keeps working. Unset: every tokenless request is served anonymously, as before.
+    # Anonymous-only mode (no credenza_url) has no login to steer clients to, so it is
+    # never gated.
+    anonymous_key: str | None = None
 
     # Plugin allowlist. If None (unset), all discovered plugins are loaded.
     # If set (including empty list), only plugins whose entry point name appears
@@ -154,6 +197,44 @@ class Settings(BaseSettings):
     # Example: DERIVA_MCP_MUTATION_REQUIRED_CLAIM={"mcp_can_mutate": true}
     # If unset, all authenticated users may mutate when the killswitch is off.
     mutation_required_claim: dict[str, Any] | None = None
+
+    # Admin claim requirement. If set, authenticated users must have a matching
+    # claim in their token introspection payload to execute admin-only tools
+    # (e.g. RAG source management and full reindex triggers). Same claim_spec
+    # format as mutation_required_claim.
+    # Example: DERIVA_MCP_ADMIN_REQUIRED_CLAIM={"groups": ["deriva-mcp-admin"]}
+    # SECURITY: unlike mutation_required_claim, this fails CLOSED -- if unset,
+    # admin-only tools are denied to all HTTP-mode callers until an operator
+    # configures this claim. Stdio mode (single local user, no token) is
+    # unaffected and always permits admin-only tools.
+    admin_required_claim: dict[str, Any] | None = None
+
+    # Per-client access requirement. Maps an OAuth client ID (the client the MCP token
+    # was issued to, from the introspection response's client_id) to a claim_spec in
+    # the same format as mutation_required_claim. A token issued to a listed client is
+    # refused (401) unless its introspection payload satisfies that client's spec.
+    # Tokens issued to clients not listed are unaffected.
+    # Example: DERIVA_MCP_CLIENT_REQUIRED_CLAIMS={"claude-connector":
+    #     {"groups": ["https://auth.globus.org/<group-uuid>"]}}
+    # SECURITY: when this is set, a token whose introspection response carries no
+    # client_id is refused, since the server cannot tell whether a rule applies
+    # (Credenza returns client_id for every token issued through a registered client).
+    client_required_claims: dict[str, dict[str, Any]] | None = None
+
+    # Per-client public-only access. Maps an OAuth client ID to a rule. Requests through
+    # a listed client still authenticate (the token is introspected and the caller is
+    # identified and audited), but their DERIVA calls run with empty credentials, as
+    # anonymous: public data only, no mutations. Optional "full_access" is a claim_spec
+    # (same format as mutation_required_claim): callers satisfying it get normal
+    # delegated access (their own DERIVA permissions) through that client.
+    # Clients not listed are unaffected.
+    # Example: DERIVA_MCP_PUBLIC_ONLY_CLIENTS={"deriva-chatbot": {},
+    #     "claude-connector": {"full_access": {"groups": ["https://auth.globus.org/<uuid>"]}}}
+    # Use it to keep restricted data out of clients that pass results to third parties
+    # (an LLM service) except for callers approved to do so.
+    # SECURITY: when this is set, a token whose introspection response carries no
+    # client_id runs public-only, since the server cannot tell whether a rule applies.
+    public_only_clients: dict[str, dict[str, Any]] | None = None
 
     # Set to True when this service runs behind a reverse proxy (Traefik, nginx,
     # Apache mod_proxy) that sets X-Forwarded-For.  Enables uvicorn's
@@ -192,6 +273,29 @@ class Settings(BaseSettings):
                 return False
         return v
 
+    @field_validator("public_only_clients")
+    @classmethod
+    def _check_public_only_clients(cls, v: dict[str, dict[str, Any]] | None) -> object:
+        """Each rule is an object whose only key is the optional "full_access" claim_spec
+        (a non-empty object). A misspelled key would silently grant nothing, so refuse it."""
+        if v is None:
+            return v
+        for client_id, rule in v.items():
+            if not isinstance(rule, dict):
+                raise ValueError(f"public_only_clients[{client_id!r}] must be an object")
+            unknown = set(rule) - {"full_access"}
+            if unknown:
+                raise ValueError(
+                    f"public_only_clients[{client_id!r}] has unknown keys {sorted(unknown)}; "
+                    "the only key is full_access"
+                )
+            full_access = rule.get("full_access")
+            if full_access is not None and (not isinstance(full_access, dict) or not full_access):
+                raise ValueError(
+                    f"public_only_clients[{client_id!r}].full_access must be a non-empty claim_spec object"
+                )
+        return v
+
     def remap_url(self, url: str) -> str:
         """Rewrite url's hostname using hostname_map.
 
@@ -216,6 +320,14 @@ class Settings(BaseSettings):
         else:
             netloc = new_host
         return urlunparse(parsed._replace(netloc=netloc))
+
+    def effective_anonymous_key(self) -> str | None:
+        """The key a tokenless request must carry to be served anonymously, or None
+        when tokenless requests are not gated (no key set, anonymous access off, or
+        anonymous-only mode with no Credenza to log in through)."""
+        if not (self.allow_anonymous and self.credenza_url and self.anonymous_key):
+            return None
+        return self.anonymous_key
 
     def validate_for_http(self) -> None:
         """Raise ValueError if any field required for HTTP transport is empty.

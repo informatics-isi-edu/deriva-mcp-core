@@ -27,7 +27,11 @@ a TLS-terminating reverse proxy (Traefik, Apache, or nginx) that:
 
 Authentication is handled entirely by the server itself -- no `ForwardAuth` middleware
 or external auth proxy is needed. The server validates each Bearer token via Credenza
-introspection and exchanges it for a DERIVA-scoped derived token.
+introspection and exchanges it for a DERIVA-scoped derived token, so DERIVA calls run
+as the caller. For OAuth clients listed in `DERIVA_MCP_PUBLIC_ONLY_CLIENTS` it skips the
+exchange and DERIVA calls run as anonymous, unless the caller satisfies that client's
+`full_access` claim spec (see
+[Public-only clients](../README.md#public-only-clients) in the README).
 
 The server must be registered as a confidential client in Credenza with:
 
@@ -41,6 +45,11 @@ with mutations blocked. A provided but invalid token is still rejected with 401.
 When `DERIVA_MCP_CREDENZA_URL` is also set, authenticated and anonymous requests
 are both supported (mixed mode). When `DERIVA_MCP_CREDENZA_URL` is not set,
 all Credenza fields become optional and the server operates in anonymous-only mode.
+
+In mixed mode, OAuth clients (Claude, Claude Code) that connect without a token are
+served anonymously and never start their login. To make them log in while keeping the
+chatbot's anonymous search, set `DERIVA_MCP_ANONYMOUS_KEY` to the same private value for
+this server and for deriva-mcp-ui; see "Anonymous key" in the README.
 
 ---
 

@@ -71,11 +71,13 @@ def set_current_user_id(user_id: str) -> None:
     _current_user_id.set(user_id)
 
 
-def set_current_bearer_token(token: str) -> None:
+def set_current_bearer_token(token: str | None) -> None:
     """Set the original MCP bearer token for the current request context.
 
     Called by the auth verifier (HTTP) so that TaskManager can re-exchange for
     a fresh derived token when a background task outlives one derived token window.
+    None for a request that must not obtain delegated credentials (public-only
+    clients), so background tasks cannot exchange it either.
     Not intended for use in tool or resource handlers.
     """
     _current_bearer_token.set(token)
@@ -107,6 +109,36 @@ def is_mutation_allowed() -> bool:
     mutation_required_claim is configured but the principal's token does not satisfy it.
     """
     return _mutation_allowed.get()
+
+
+# Per-request admin permission. Set by the auth verifier in HTTP mode based on the
+# admin_required_claim config. Defaults to True so that stdio mode (where verify_token
+# is never called) implicitly permits admin-only tools for the local user. In HTTP
+# mode the verifier always sets this explicitly -- False when admin_required_claim is
+# not configured (fail closed), unlike mutation_allowed which fails open.
+_admin_allowed: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "admin_allowed", default=True
+)
+
+
+def set_admin_allowed(allowed: bool) -> None:
+    """Set whether the current request principal is permitted to execute admin-only tools.
+
+    Called by the auth verifier (HTTP) after evaluating the admin_required_claim
+    config against the token introspection payload. Not intended for use in tool handlers.
+    """
+    _admin_allowed.set(allowed)
+
+
+def is_admin_allowed() -> bool:
+    """Return whether the current request principal may execute admin-only tools.
+
+    Returns True in stdio mode (default, single local user). In HTTP mode, returns
+    True only if admin_required_claim is configured and the principal's token
+    satisfies it -- False both when the claim is unsatisfied and when
+    admin_required_claim is not configured at all (fail closed).
+    """
+    return _admin_allowed.get()
 
 
 # Module-level reference to the DerivedTokenCache singleton. Set by
@@ -298,8 +330,9 @@ def get_credential(hostname: str) -> dict:
     """Return the credential for the given hostname in the current request context.
 
     Works in both HTTP and stdio mode:
-    - HTTP mode: returns the per-request derived token (hostname is ignored;
-      the token is already scoped to the right server by the token exchange).
+    - HTTP mode: returns the per-request credential (hostname is ignored): the
+      derived token from the token exchange, or {} for an anonymous or
+      public-only request.
     - stdio mode: reads from ~/.deriva/credential.json for the (remapped) hostname.
 
     Use this in plugins that construct higher-level DERIVA clients directly, e.g.:

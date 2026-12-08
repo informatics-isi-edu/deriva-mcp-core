@@ -505,7 +505,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
             logger.error("rag_search failed: %s", exc, exc_info=True)
             return json.dumps({"error": str(exc)})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_update_docs(
         source_name: str | None = None,
         force: bool = False,
@@ -534,7 +534,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
             logger.error("rag_update_docs failed: %s", exc, exc_info=True)
             return json.dumps({"error": str(exc)})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_update_docs_async(
         source_name: str | None = None,
         force: bool = False,
@@ -709,7 +709,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
             logger.error("rag_status failed: %s", exc, exc_info=True)
             return json.dumps({"error": str(exc)})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_ingest(source_name: str | None = None) -> str:
         """Force a full re-crawl and reindex as a background task. Returns task_id immediately.
 
@@ -765,7 +765,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
             return json.dumps({"error": str(exc)})
         return json.dumps({"task_id": task_id, "status": "submitted"})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_add_source(
         name: str,
         repo_owner: str,
@@ -776,7 +776,9 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
     ) -> str:
         """Register a new documentation source and immediately index it.
 
-        Persists the source to sources.json so it survives restarts.
+        Persists the source to sources.json so it survives restarts, but only when
+        indexing found at least one document: a repository, branch or path that does
+        not exist (or holds no documents) is reported as an error and not saved.
         Sources added via this tool are merged with built-in and plugin-declared
         sources at startup; plugin-declared sources take precedence on name conflict.
 
@@ -790,28 +792,37 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
         """
         if any(s.name == name for s in all_sources):
             return json.dumps({"error": f"Source {name!r} already exists"})
+        src = DocSource(
+            name=name,
+            owner=repo_owner,
+            repo=repo_name,
+            branch=branch,
+            path_prefix=path_prefix,
+            doc_type=doc_type,
+        )
+        # Index first and save only on success, so a guessed or mistyped repository
+        # is not persisted and retried (and failing) at every startup.
         try:
-            src = DocSource(
-                name=name,
-                owner=repo_owner,
-                repo=repo_name,
-                branch=branch,
-                path_prefix=path_prefix,
-                doc_type=doc_type,
-            )
-            docs_manager.add_source(src)
-            all_sources.append(src)
             count = await docs_manager.update(src)
-            return json.dumps({
-                "status": "added",
-                "name": name,
-                "chunks_indexed": count,
-            })
         except Exception as exc:
             logger.error("rag_add_source failed: %s", exc, exc_info=True)
-            return json.dumps({"error": str(exc)})
+            return json.dumps({"error": f"{exc}; source {name!r} was not saved"})
+        if not count:
+            return json.dumps({
+                "error": (
+                    f"No documents found in {repo_owner}/{repo_name} on branch {branch!r} "
+                    f"under {path_prefix!r}; source {name!r} was not saved"
+                )
+            })
+        docs_manager.add_source(src)
+        all_sources.append(src)
+        return json.dumps({
+            "status": "added",
+            "name": name,
+            "chunks_indexed": count,
+        })
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_remove_source(name: str) -> str:
         """Remove a runtime-added documentation source and delete its indexed chunks.
 
@@ -821,10 +832,14 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
         Args:
             name: Source name to remove (e.g., "myproject-docs").
         """
+        # Distinguish a mistyped name from a protected source: source names are already
+        # public through rag_status, and only admins reach this tool.
         if not docs_manager.is_runtime_source(name):
+            if not any(s.name == name for s in all_sources):
+                return json.dumps({"error": f"No source named {name!r} (see rag_status for the sources)."})
             return json.dumps({
                 "error": (
-                    f"Source {name!r} is not a runtime-added source and cannot be removed. "
+                    f"Source {name!r} is built in or declared by a plugin and cannot be removed. "
                     "Only sources added via rag_add_source can be removed."
                 )
             })
@@ -842,7 +857,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
             logger.error("rag_remove_source failed: %s", exc, exc_info=True)
             return json.dumps({"error": str(exc)})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_import_chunks(
         file_path: str,
         source_name: str | None = None,
@@ -916,7 +931,7 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
 
         return json.dumps({"status": "imported", "chunk_count": total})
 
-    @ctx.tool(mutates=False)
+    @ctx.tool(mutates=False, admin=True)
     async def rag_ingest_datasets(
         hostname: str,
         catalog_id: str,

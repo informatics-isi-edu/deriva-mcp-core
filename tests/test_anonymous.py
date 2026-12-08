@@ -313,6 +313,110 @@ def test_health_probe_does_not_audit(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Anonymous key: mixed mode serves tokenless requests only with the key
+# ---------------------------------------------------------------------------
+
+_PRM_URL = "https://mcp.test.example.org/.well-known/oauth-protected-resource"
+
+
+def _gated(**kwargs):
+    return AnonymousPermitMiddleware(_make_echo_app(), verifier=None, **kwargs)
+
+
+def test_anonymous_key_absent_refused_with_challenge():
+    client = TestClient(_gated(anonymous_key="k1", resource_metadata_url=_PRM_URL))
+    resp = client.get("/")
+    assert resp.status_code == 401
+    challenge = resp.headers["www-authenticate"]
+    assert challenge.startswith("Bearer ")
+    assert f'resource_metadata="{_PRM_URL}"' in challenge
+
+
+def test_anonymous_key_wrong_refused():
+    client = TestClient(_gated(anonymous_key="k1"))
+    assert client.get("/", headers={"X-Deriva-Anonymous-Key": "k2"}).status_code == 401
+
+
+def test_anonymous_key_match_served_anonymously(monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.auth.anonymous.audit_event", mock_audit)
+    client = TestClient(_gated(anonymous_key="k1"))
+    assert client.get("/", headers={"X-Deriva-Anonymous-Key": "k1"}).status_code == 200
+    assert any(c.args[0] == "anonymous_access" for c in mock_audit.call_args_list)
+
+
+def test_anonymous_key_none_serves_every_tokenless_request():
+    assert TestClient(_gated(anonymous_key=None)).get("/").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/health", "/.well-known/oauth-protected-resource/mcp"])
+def test_anonymous_key_not_needed_for_probes_and_discovery(path):
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    inner = Starlette(routes=[Route(path, lambda request: PlainTextResponse("ok"))])
+    client = TestClient(AnonymousPermitMiddleware(inner, anonymous_key="k1"))
+    assert client.get(path).status_code == 200
+
+
+async def test_invalid_token_401_names_resource_metadata(httpx_mock, test_settings):
+    httpx_mock.add_response(url=f"{test_settings.credenza_url}/introspect", json={"active": False})
+    verifier = CredenzaTokenVerifier(
+        test_settings, DerivedTokenCache(test_settings), IntrospectionCache(test_settings)
+    )
+    middleware = AnonymousPermitMiddleware(
+        _make_echo_app(), verifier=verifier, resource_metadata_url=_PRM_URL
+    )
+    resp = TestClient(middleware).get("/", headers={"Authorization": "Bearer badtoken"})
+    assert resp.status_code == 401
+    assert f'resource_metadata="{_PRM_URL}"' in resp.headers["www-authenticate"]
+
+
+def test_effective_anonymous_key():
+    assert Settings().effective_anonymous_key() is None  # anonymous off
+    assert Settings(anonymous_key="k").effective_anonymous_key() is None  # anonymous off
+    assert _anon_settings(anonymous_key="k").effective_anonymous_key() is None  # anonymous-only
+    assert _mixed_settings().effective_anonymous_key() is None  # opt-in: unset means not gated
+    assert _mixed_settings(anonymous_key="").effective_anonymous_key() is None
+    assert _mixed_settings(anonymous_key="private").effective_anonymous_key() == "private"
+
+
+def test_anonymous_key_read_from_environment(monkeypatch):
+    monkeypatch.setenv("DERIVA_MCP_ANONYMOUS_KEY", "from-env")
+    assert _mixed_settings().effective_anonymous_key() == "from-env"
+
+
+def test_build_http_app_mixed_mode_gates_tokenless_requests():
+    """End to end: mixed mode refuses a tokenless MCP request without the key, with a
+    challenge naming the PRM endpoint, and still serves /health and discovery."""
+    mcp = create_server(transport="http", settings=_mixed_settings(anonymous_key="k1"))
+    client = TestClient(build_http_app(mcp), raise_server_exceptions=False)
+    resp = client.post("/", json={})
+    assert resp.status_code == 401
+    assert 'resource_metadata="https://mcp.test.example.org/.well-known/oauth-protected-resource"' in (
+        resp.headers["www-authenticate"]
+    )
+    assert client.get("/health").status_code == 200
+    assert client.get("/.well-known/oauth-protected-resource").status_code == 200
+
+
+def test_build_http_app_mixed_mode_without_key_serves_tokenless_requests():
+    """Opt-in: mixed mode with no key behaves as before the gate existed."""
+    mcp = create_server(transport="http", settings=_mixed_settings())
+    assert mcp._anonymous_key is None
+    middleware = AnonymousPermitMiddleware(_make_echo_app(), anonymous_key=mcp._anonymous_key)
+    assert TestClient(middleware).get("/").status_code == 200
+
+
+def test_build_http_app_anonymous_only_not_gated():
+    mcp = create_server(transport="http", settings=_anon_settings(anonymous_key="k1"))
+    assert mcp._anonymous_key is None
+
+
+# ---------------------------------------------------------------------------
 # validate_for_http with allow_anonymous
 # ---------------------------------------------------------------------------
 

@@ -272,6 +272,10 @@ def create_server(
             # Stash the verifier (may be None for anonymous-only mode) so
             # build_http_app() can wire up AnonymousPermitMiddleware correctly.
             mcp._allow_anonymous_verifier = verifier  # type: ignore[attr-defined]
+            # Tokenless requests need the anonymous key in mixed mode (None: not gated);
+            # 401s name the protected resource metadata so OAuth clients can log in.
+            mcp._anonymous_key = cfg.effective_anonymous_key()  # type: ignore[attr-defined]
+            mcp._resource_metadata_url = None  # type: ignore[attr-defined]
 
             # Register the RFC 9728 protected resource metadata endpoint manually.
             # FastMCP only registers this when auth= is passed, but auth= requires
@@ -285,7 +289,9 @@ def create_server(
                     resource=_resource_url,
                     authorization_servers=[AnyHttpUrl(cfg.credenza_url)],
                 )
-                _prm_path = urlparse(str(build_resource_metadata_url(_resource_url))).path
+                _prm_url = str(build_resource_metadata_url(_resource_url))
+                _prm_path = urlparse(_prm_url).path
+                mcp._resource_metadata_url = _prm_url  # type: ignore[attr-defined]
 
                 @mcp.custom_route(_prm_path, methods=["GET"])
                 async def _oauth_protected_resource(request: Request) -> Response:
@@ -370,7 +376,12 @@ def build_http_app(mcp, cfg: Settings | None = None):
     verifier = getattr(mcp, "_allow_anonymous_verifier", _MISSING)
     if verifier is not _MISSING:
         from .auth.anonymous import AnonymousPermitMiddleware
-        app.add_middleware(AnonymousPermitMiddleware, verifier=verifier)
+        app.add_middleware(
+            AnonymousPermitMiddleware,
+            verifier=verifier,
+            anonymous_key=getattr(mcp, "_anonymous_key", None),
+            resource_metadata_url=getattr(mcp, "_resource_metadata_url", None),
+        )
 
     # Inner middleware: capture request.client.host into the audit contextvar.
     # Runs after ProxyHeadersMiddleware (if enabled) has already updated request.client.

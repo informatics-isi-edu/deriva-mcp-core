@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from deriva_mcp_core.context import set_mutation_allowed
+from deriva_mcp_core.context import set_admin_allowed, set_mutation_allowed
 from deriva_mcp_core.plugin.api import (
     PluginContext,
     RagDatasetIndexerDeclaration,
@@ -376,6 +376,159 @@ async def test_no_claim_config_no_guard_overhead(mcp):
 
     result = await write_tool()
     assert result == "ok"
+
+
+# ---------------------------------------------------------------------------
+# Admin claim guard
+# ---------------------------------------------------------------------------
+
+
+async def test_admin_allowed_when_contextvar_true(ctx):
+    set_admin_allowed(True)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def admin_tool():
+        return "ok"
+
+    result = await admin_tool()
+    assert result == "ok"
+
+
+async def test_admin_denied_when_contextvar_false(ctx):
+    set_admin_allowed(False)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def admin_tool():
+        return "ok"
+
+    result = await admin_tool()
+    assert "admin" in result
+
+
+async def test_admin_guard_does_not_block_non_admin_tools(ctx):
+    set_admin_allowed(False)
+
+    @ctx.tool(mutates=False, admin=False)
+    async def read_tool():
+        return "data"
+
+    result = await read_tool()
+    assert result == "data"
+
+
+async def test_admin_guard_independent_of_mutation_claim(mcp):
+    """admin=True on a mutates=False tool is gated even with no mutation config at all."""
+    ctx = PluginContext(mcp, disable_mutating_tools=False, mutation_required_claim=None)
+    set_admin_allowed(False)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def admin_tool():
+        return "ok"
+
+    result = await admin_tool()
+    assert "admin" in result
+
+
+def _audit_calls(mock_audit):
+    return [(c.args[0], c.kwargs) for c in mock_audit.call_args_list]
+
+
+async def test_admin_tool_success_audited(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.plugin.api.audit_event", mock_audit)
+    set_admin_allowed(True)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def rag_add_source(name: str, repo_owner: str):
+        return '{"status": "added"}'
+
+    await rag_add_source(name="docs", repo_owner="org")
+    assert _audit_calls(mock_audit) == [("rag_add_source", {"arguments": {"name": "docs", "repo_owner": "org"}})]
+
+
+async def test_admin_tool_error_result_audited_as_failed(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.plugin.api.audit_event", mock_audit)
+    set_admin_allowed(True)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def rag_add_source(name: str):
+        return '{"error": "404 Not Found"}'
+
+    await rag_add_source(name="docs")
+    [(event, fields)] = _audit_calls(mock_audit)
+    assert event == "rag_add_source_failed"
+    assert fields["error_type"] == "tool_error"
+    assert fields["error"] == "404 Not Found"
+
+
+async def test_admin_tool_exception_audited_and_raised(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.plugin.api.audit_event", mock_audit)
+    set_admin_allowed(True)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def rag_ingest():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await rag_ingest()
+    assert _audit_calls(mock_audit) == [("rag_ingest_failed", {"arguments": {}, "error_type": "RuntimeError"})]
+
+
+async def test_admin_tool_audit_summarizes_bulk_arguments(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.plugin.api.audit_event", mock_audit)
+    set_admin_allowed(True)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def rag_import_chunks(chunks: list, source_name: str, note: str):
+        return '{"status": "ok"}'
+
+    await rag_import_chunks(chunks=[{"text": "secret"}] * 3, source_name="s", note="x" * 500)
+    [(_, fields)] = _audit_calls(mock_audit)
+    assert fields["arguments"] == {"chunks": "<list len=3>", "source_name": "s", "note": "<str len=500>"}
+
+
+async def test_admin_denied_is_not_audited_as_a_call(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_audit = MagicMock()
+    monkeypatch.setattr("deriva_mcp_core.plugin.api.audit_event", mock_audit)
+    set_admin_allowed(False)
+
+    @ctx.tool(mutates=False, admin=True)
+    async def rag_ingest():
+        return "ok"
+
+    await rag_ingest()
+    assert [e for e, _ in _audit_calls(mock_audit)] == ["admin_claim_denied"]
+
+
+async def test_mutation_and_admin_guards_both_apply(mcp):
+    """A tool can be both mutates=True and admin=True; either guard can deny it."""
+    ctx = PluginContext(
+        mcp,
+        disable_mutating_tools=False,
+        mutation_required_claim={"groups": ["mcp-mutators"]},
+    )
+    set_mutation_allowed(True)
+    set_admin_allowed(False)  # mutation claim passes, admin claim does not
+
+    @ctx.tool(mutates=True, admin=True)
+    async def write_admin_tool():
+        return "ok"
+
+    result = await write_admin_tool()
+    assert "admin" in result
 
 
 def test_allowlist_skipped_plugin_logs_warning(ctx, caplog):
