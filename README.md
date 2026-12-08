@@ -138,6 +138,7 @@ and the [Deployment Guide](docs/deployment-guide.md).
 | `DERIVA_MCP_CLIENT_ID`                            | `deriva-mcp`                  | Client ID registered with Credenza                                                                                                                                                                                                     |
 | `DERIVA_MCP_DERIVA_RESOURCE`                      | `urn:deriva:rest:service:all` | Resource identifier to request in token exchange                                                                                                                                                                                       |
 | `DERIVA_MCP_ALLOW_ANONYMOUS`                      | `false`                       | Allow unauthenticated requests (see [Anonymous Access](#anonymous-access))                                                                                                                                                             |
+| `DERIVA_MCP_ANONYMOUS_KEY`                        | *(unset)*                     | Opt-in, mixed mode: when set, a tokenless request must send it in `X-Deriva-Anonymous-Key` to be served anonymously; set the same value for deriva-mcp-ui (see [Anonymous Access](#anonymous-access))                                 |
 | `DERIVA_MCP_DISABLE_MUTATING_TOOLS`               | `true`                        | When `true`, all tools registered as mutating return an error without executing                                                                                                                                                        |
 | `DERIVA_MCP_PLUGIN_ALLOWLIST`                     | *(unset -- allow all)*        | Comma-separated list of plugin entry point names to load; empty string disables all external plugins                                                                                                                                   |
 | `DERIVA_MCP_MUTATION_REQUIRED_CLAIM`              | *(unset)*                     | JSON claim spec that must match the token introspection payload before mutations are permitted (e.g. `{"groups": ["deriva-mcp-mutator"]}`)                                                                                             |
@@ -248,8 +249,35 @@ requiring users to authenticate would be unnecessary friction.
 
 | `DERIVA_MCP_CREDENZA_URL` set? | Mode           | Effect                                                                      |
 |--------------------------------|----------------|-----------------------------------------------------------------------------|
-| Yes                            | Mixed          | Both authenticated and anonymous requests work                              |
+| Yes                            | Mixed          | Both authenticated and anonymous requests work (see the anonymous key below) |
 | No                             | Anonymous-only | Credenza fields are not required at startup; any provided token is rejected |
+
+#### Anonymous key (opt-in, mixed mode)
+
+**The problem it addresses.** OAuth clients start their login only when the server
+answers `401`. In mixed mode the server answers a request without a token anonymously,
+so an MCP client such as Claude (claude.ai, Claude Science) or Claude Code connects
+anonymously, sees only public data, and never asks its user to log in; the user has to
+disconnect and reconnect the connector to authenticate. Turning anonymous access off
+fixes that, but also ends the anonymous (search-only) sessions of the chatbot,
+deriva-mcp-ui, which calls the server with no token.
+
+**What it does.** Set `DERIVA_MCP_ANONYMOUS_KEY` to the same private value in the MCP
+server's and the chatbot's configuration (for example `openssl rand -hex 32`). A request
+without a token is then served anonymously only when its `X-Deriva-Anonymous-Key` header
+equals the key, which the chatbot sends for its anonymous sessions. Any other tokenless
+request gets `401` with a `WWW-Authenticate` challenge naming the protected resource
+metadata (RFC 9728), so OAuth clients find the authorization server and start their
+login. `/health` and `/.well-known/` paths never need the key. Requests with a token are
+unaffected, and an invalid token's `401` now carries the same challenge.
+
+**Defaults.** Unset, every tokenless request is served anonymously, as before.
+Anonymous-only mode (no `DERIVA_MCP_CREDENZA_URL`) is never gated: there is no login to
+send clients to. The key is a shared secret between two services, not a user credential:
+whoever holds it gets anonymous (public, read-only) access, nothing more.
+
+**Rollout.** Update deriva-mcp-ui first and set the key in both configurations; a server
+with a key refuses the anonymous calls of a chatbot that does not send it.
 
 Example (anonymous-only, public read-only catalog):
 

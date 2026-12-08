@@ -162,6 +162,17 @@ class Settings(BaseSettings):
     # is rejected with 401 and all traffic is anonymous.
     allow_anonymous: bool = False
 
+    # Anonymous key (opt-in; mixed mode only: allow_anonymous with credenza_url set). When
+    # set, a request without a bearer token is served anonymously only when it carries this
+    # value in the X-Deriva-Anonymous-Key header; any other tokenless request gets 401 with
+    # an RFC 9728 WWW-Authenticate challenge, so OAuth clients (Claude, Claude Code) start
+    # their login instead of silently connecting anonymously. Set the same value as the
+    # chatbot's (deriva-mcp-ui) DERIVA_MCP_ANONYMOUS_KEY so its anonymous search-only mode
+    # keeps working. Unset: every tokenless request is served anonymously, as before.
+    # Anonymous-only mode (no credenza_url) has no login to steer clients to, so it is
+    # never gated.
+    anonymous_key: str | None = None
+
     # Plugin allowlist. If None (unset), all discovered plugins are loaded.
     # If set (including empty list), only plugins whose entry point name appears
     # in the list are loaded. An empty list disables all external plugins.
@@ -271,6 +282,14 @@ class Settings(BaseSettings):
         else:
             netloc = new_host
         return urlunparse(parsed._replace(netloc=netloc))
+
+    def effective_anonymous_key(self) -> str | None:
+        """The key a tokenless request must carry to be served anonymously, or None
+        when tokenless requests are not gated (no key set, anonymous access off, or
+        anonymous-only mode with no Credenza to log in through)."""
+        if not (self.allow_anonymous and self.credenza_url and self.anonymous_key):
+            return None
+        return self.anonymous_key
 
     def validate_for_http(self) -> None:
         """Raise ValueError if any field required for HTTP transport is empty.

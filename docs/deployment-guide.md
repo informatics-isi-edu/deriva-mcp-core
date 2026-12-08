@@ -42,6 +42,11 @@ When `DERIVA_MCP_CREDENZA_URL` is also set, authenticated and anonymous requests
 are both supported (mixed mode). When `DERIVA_MCP_CREDENZA_URL` is not set,
 all Credenza fields become optional and the server operates in anonymous-only mode.
 
+In mixed mode, OAuth clients (Claude, Claude Code) that connect without a token are
+served anonymously and never start their login. To make them log in while keeping the
+chatbot's anonymous search, set `DERIVA_MCP_ANONYMOUS_KEY` to the same private value for
+this server and for deriva-mcp-ui; see "Anonymous key" in the README.
+
 ---
 
 ## Docker Compose (deriva-docker)
