@@ -615,6 +615,37 @@ class TestRagAddSource:
 
 
 # ---------------------------------------------------------------------------
+# Tests: rag_remove_source tells a mistyped name from a protected source
+# ---------------------------------------------------------------------------
+
+
+class TestRagRemoveSource:
+    async def test_unknown_name(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.is_runtime_source = MagicMock(return_value=False)
+        result = json.loads(await tools["rag_remove_source"]("no-such-source"))
+        assert result["error"].startswith("No source named 'no-such-source'")
+        docs_mgr.remove_source.assert_not_called()
+
+    async def test_builtin_source_protected(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.is_runtime_source = MagicMock(return_value=False)
+        result = json.loads(await tools["rag_remove_source"]("deriva-py-docs"))
+        assert "built in or declared by a plugin" in result["error"]
+        docs_mgr.remove_source.assert_not_called()
+
+    async def test_runtime_source_removed(self, ctx, mock_store):
+        tools, docs_mgr = _register_rag(ctx, mock_store)
+        docs_mgr.update = AsyncMock(return_value=2)
+        await tools["rag_add_source"](name="extra", repo_owner="org", repo_name="repo")
+        docs_mgr.is_runtime_source = MagicMock(return_value=True)
+        mock_store.delete_source = AsyncMock()
+        result = json.loads(await tools["rag_remove_source"]("extra"))
+        assert result == {"status": "removed", "name": "extra"}
+        docs_mgr.remove_source.assert_called_once_with("extra")
+
+
+# ---------------------------------------------------------------------------
 # Tests: rag_ingest (async task submission)
 # ---------------------------------------------------------------------------
 

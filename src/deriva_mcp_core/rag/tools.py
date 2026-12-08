@@ -832,10 +832,14 @@ def register(ctx: PluginContext, env_file: str | None = None) -> None:
         Args:
             name: Source name to remove (e.g., "myproject-docs").
         """
+        # Distinguish a mistyped name from a protected source: source names are already
+        # public through rag_status, and only admins reach this tool.
         if not docs_manager.is_runtime_source(name):
+            if not any(s.name == name for s in all_sources):
+                return json.dumps({"error": f"No source named {name!r} (see rag_status for the sources)."})
             return json.dumps({
                 "error": (
-                    f"Source {name!r} is not a runtime-added source and cannot be removed. "
+                    f"Source {name!r} is built in or declared by a plugin and cannot be removed. "
                     "Only sources added via rag_add_source can be removed."
                 )
             })
